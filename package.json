@@ -1,0 +1,12 @@
+{
+  "dependencies": {
+    "@radix-ui/react-accordion": "^1.2.12",
+    "axios": "^1.11.0",
+    "dotenv": "^17.3.1",
+    "mongoose": "^9.2.3",
+    "node-cron": "^4.2.1"
+  },
+  "scripts": {
+    "seed:backend": "cd backend && npm run seed"
+  }
+}

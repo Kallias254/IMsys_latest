@@ -1,0 +1,148 @@
+const moment = require('moment');
+const { randomUUID } = require('crypto');
+const MikrotikUser = require('../models/MikrotikUser');
+const WalletTransaction = require('../models/WalletTransaction');
+const { sendAcknowledgementSms } = require('../services/smsService');
+const smsTriggers = require('../constants/smsTriggers');
+
+/**
+ * Processes a subscription payment with a priority-based logic.
+ * 1. Credits the full amount to the user's wallet.
+ * 2. Pays for one month of service if the subscription is expired.
+ * 3. Pays off any outstanding debt.
+ * 4. Buys future months of service with any remainder.
+ * @param {string} mikrotikUserId - The ID of the Mikrotik user.
+ * @param {number} amountPaid - The total amount paid by the user.
+ * @param {string} paymentSource - The source of the payment (e.g., 'Cash', 'M-Pesa').
+ * @param {string} externalTransactionId - The transaction ID from the payment provider.
+ * @param {string} adminId - The ID of the admin processing the payment (if applicable).
+ * @param {object} session - The Mongoose session for atomic operations.
+ */
+const processSubscriptionPayment = async (mikrotikUserId, amountPaid, paymentSource, externalTransactionId, adminId = null, session) => {
+  console.log(`[${new Date().toISOString()}] Starting payment processing for user ${mikrotikUserId} with amount ${amountPaid}`);
+  
+  // Atomically credit the user's wallet and get the updated user document
+  const user = await MikrotikUser.findByIdAndUpdate(
+    mikrotikUserId,
+    { $inc: { walletBalance: amountPaid } },
+    { new: true, session }
+  ).populate('package');
+
+  if (!user) {
+    console.error(`[${new Date().toISOString()}] User not found for payment processing: ${mikrotikUserId}`);
+    throw new Error(`User not found for payment processing: ${mikrotikUserId}`);
+  }
+  console.log(`[${new Date().toISOString()}] User found: ${user.username}, new wallet balance after credit: ${user.walletBalance}, expiry: ${user.expiryDate}`);
+
+  // Create a wallet transaction record for the initial credit
+  await WalletTransaction.create([{
+    tenant: user.tenant,
+    mikrotikUser: user._id,
+    transactionId: `WT-CREDIT-${randomUUID()}`,
+    type: 'Credit',
+    amount: amountPaid,
+    source: paymentSource,
+    balanceAfter: user.walletBalance,
+    comment: `Payment received. Original TX ID: ${externalTransactionId}`,
+    processedBy: adminId,
+  }], { session });
+  console.log(`[${new Date().toISOString()}] Wallet transaction (credit) created.`);
+
+  if (!user.package || !user.package.price || user.package.price <= 0) {
+    console.warn(`[${new Date().toISOString()}] User ${user.username} has no valid package price. Amount credited to wallet.`);
+    // No need to save here, as the final save will handle it.
+    return;
+  }
+  console.log(`[${new Date().toISOString()}] Package price: ${user.package.price}`);
+
+  const packagePrice = user.package.price;
+  let monthsExtended = 0;
+  const now = moment();
+  let newExpiryDate = moment(user.expiryDate || now);
+  console.log(`[${new Date().toISOString()}] Initial expiry date: ${newExpiryDate.toISOString()}`);
+
+  // Pay for one month if expired and has funds
+  if (newExpiryDate.isBefore(now) && user.walletBalance >= packagePrice) {
+    console.log(`[${new Date().toISOString()}] User expired. Renewing for 1 month.`);
+    user.walletBalance -= packagePrice;
+    newExpiryDate = now.add(1, 'months');
+    user.expiryDate = newExpiryDate.toDate();
+    monthsExtended += 1;
+
+    await WalletTransaction.create([{
+      tenant: user.tenant,
+      mikrotikUser: user._id,
+      transactionId: `DEBIT-RENEW-${randomUUID()}`,
+      type: 'Debit',
+      amount: packagePrice,
+      source: 'Subscription Renewal',
+      balanceAfter: user.walletBalance,
+      comment: 'Automatic renewal of 1 month.',
+    }], { session });
+    console.log(`[${new Date().toISOString()}] Wallet transaction (renewal debit) created. New expiry: ${user.expiryDate}`);
+  }
+
+  // Buy future months with remaining balance
+  if (user.walletBalance >= packagePrice) {
+    const futureMonthsToBuy = Math.floor(user.walletBalance / packagePrice);
+    if (futureMonthsToBuy > 0) {
+      const costOfFutureMonths = futureMonthsToBuy * packagePrice;
+      console.log(`[${new Date().toISOString()}] Purchasing ${futureMonthsToBuy} future month(s).`);
+      
+      let currentExpiry = moment(user.expiryDate);
+      user.expiryDate = currentExpiry.add(futureMonthsToBuy, 'months').toDate();
+      monthsExtended += futureMonthsToBuy;
+      user.walletBalance -= costOfFutureMonths;
+
+      await WalletTransaction.create([{
+        tenant: user.tenant,
+        mikrotikUser: user._id,
+        transactionId: `DEBIT-FUTURE-${randomUUID()}`,
+        type: 'Debit',
+        amount: costOfFutureMonths,
+        source: 'Subscription Purchase',
+        balanceAfter: user.walletBalance,
+        comment: `Automatic purchase of ${futureMonthsToBuy} future month(s).`,
+      }], { session });
+      console.log(`[${new Date().toISOString()}] Wallet transaction (future purchase debit) created. New expiry: ${user.expiryDate}`);
+    }
+  }
+
+  await user.save({ session });
+  console.log(`[${new Date().toISOString()}] User saved. Final expiry: ${user.expiryDate}, final balance: ${user.walletBalance}`);
+
+  if (monthsExtended > 0 && !user.isManuallyDisconnected) {
+    console.log(`[${new Date().toISOString()}] Reconnecting Mikrotik user ${user.username} via state-based sync.`);
+    user.isSuspended = false;
+    user.syncStatus = 'pending';
+    await user.save({ session }); // Save again to reflect suspension/sync status
+
+    const mikrotikSyncQueue = require('../queues/mikrotikSyncQueue');
+    await mikrotikSyncQueue.add('syncUser', {
+      mikrotikUserId: user._id,
+      tenantId: user.tenant,
+    });
+  }
+
+  try {
+    console.log(`[${new Date().toISOString()}] Sending payment acknowledgement SMS.`);
+    await sendAcknowledgementSms(
+      smsTriggers.PAYMENT_RECEIVED,
+      user.mobileNumber,
+      {
+        officialName: user.officialName,
+        amountPaid: amountPaid,
+        walletBalance: user.walletBalance.toFixed(2),
+        userId: user.user,
+        tenant: user.tenant,
+        mikrotikUser: user._id,
+      }
+    );
+  } catch (error) {
+    console.error(`[${new Date().toISOString()}] Failed to send payment acknowledgement SMS for user ${user.username}:`, error);
+  }
+
+  console.log(`[${new Date().toISOString()}] Payment processing complete for ${user.username}.`);
+};
+
+module.exports = { processSubscriptionPayment };
